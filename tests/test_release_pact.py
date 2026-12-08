@@ -400,3 +400,105 @@ def test_6_two_tranche_partial_expiry_and_withdraw_transfer():
     assert w_s["withdrawn_wei"] == 100
     assert (builder, 120) in h.emitted_transfers
     assert (sponsor, 100) in h.emitted_transfers
+
+
+def test_7_unverifiable_fetch_does_not_exhaust_shared_tranche_limit():
+    """Regression: 15 refunded UNVERIFIABLE_FETCH submissions across multiple accounts
+    must NOT exhaust MAX_TOTAL_AUDITS_PER_TRANCHE (15), and a later valid proof must
+    still unlock the tranche while refunds and escrow balances remain exact.
+    """
+    h, _, rp, _ = _make_contract()
+    sponsor = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    honest_builder = "0x9999999999999999999999999999999999999999"
+    spam_accounts = [
+        f"0x{str(i + 1) * 40}" for i in range(5)
+    ]  # 5 accounts x 3 submissions = 15 UNVERIFIABLE_FETCH attempts
+
+    h.sender = sponsor
+    h.value = 100
+    h.prompt_queue = [
+        json.dumps({"verdict": "OBSERVABLE_DELIVERABLE", "reason": "CONCRETE_FEATURE_CRITERION"}),
+        json.dumps({"verdict": "OBSERVABLE_DELIVERABLE", "reason": "CONCRETE_FEATURE_CRITERION"}),
+    ]
+    pact = json.loads(
+        rp.create_release_pact(
+            "Flask 3.1",
+            json.dumps(["Support SECRET_KEY_FALLBACKS key rotation"]),
+            "https://raw.githubusercontent.com/pallets/flask/",
+            900,
+            "2024-11-01",
+        )
+    )
+    assert pact["status"] == "OPEN"
+    assert pact["remaining_wei"] == 100
+
+    # Short file so lines 9000..9020 deterministically produce EMPTY_LINE_SLICE -> UNVERIFIABLE_FETCH
+    h.web_responses[FLASK_URL] = (
+        200,
+        "Version 3.1.0\nReleased 2024-11-13\n- Support key rotation with SECRET_KEY_FALLBACKS config.\n",
+    )
+
+    total_failed_submissions = 0
+    for acct in spam_accounts:
+        for _ in range(3):
+            h.sender = acct
+            h.value = 20
+            res = json.loads(rp.submit_delivery_proof("pact-1", 0, FLASK_URL, 9000, 9020))
+            assert res["verdict"] == "UNVERIFIABLE_FETCH"
+            assert res["reason"] == "EMPTY_LINE_SLICE"
+            assert res["payout_recipient"] == acct
+            assert res["payout_wei"] == 20
+            total_failed_submissions += 1
+
+    assert total_failed_submissions == 15
+
+    # Every account received full stake refunds; shared claim limit and escrow balance remain untouched
+    for acct in spam_accounts:
+        assert rp.get_refundable_balance(acct) == 60
+    assert rp.get_refundable_balance(sponsor) == 0
+
+    mid_pact = json.loads(rp.get_pact("pact-1"))
+    assert mid_pact["status"] == "OPEN"
+    assert mid_pact["remaining_wei"] == 100
+    assert mid_pact["tranches"][0]["status"] == "OPEN"
+    assert mid_pact["tranches"][0]["audit_attempts"] == 0
+    assert mid_pact["tranches"][0]["unverifiable_attempts"] == 15
+
+    # A later valid proof still unlocks the tranche cleanly
+    h.sender = honest_builder
+    h.value = 20
+    h.prompt_queue = [
+        json.dumps(
+            {
+                "verdict": "FEATURE_DELIVERED",
+                "reason": "EXPLICIT_RELEASE_NOTE_MATCH",
+                "quote": "- Support key rotation with SECRET_KEY_FALLBACKS config.",
+                "summary": "Flask 3.1.0 explicitly ships SECRET_KEY_FALLBACKS key rotation.",
+            }
+        ),
+        json.dumps(
+            {
+                "verdict": "FEATURE_DELIVERED",
+                "reason": "EXPLICIT_RELEASE_NOTE_MATCH",
+                "quote": "- Support key rotation with SECRET_KEY_FALLBACKS config.",
+                "summary": "Flask 3.1.0 explicitly ships SECRET_KEY_FALLBACKS key rotation.",
+            }
+        ),
+    ]
+    win = json.loads(rp.submit_delivery_proof("pact-1", 0, FLASK_URL, 1, 5))
+    assert win["verdict"] == "FEATURE_DELIVERED"
+    assert win["payout_recipient"] == honest_builder
+    assert win["payout_wei"] == 120
+
+    final_pact = json.loads(rp.get_pact("pact-1"))
+    assert final_pact["status"] == "FULLY_DELIVERED"
+    assert final_pact["remaining_wei"] == 0
+    assert final_pact["tranches"][0]["status"] == "DELIVERED_UNLOCKED"
+    assert final_pact["tranches"][0]["audit_attempts"] == 1
+    assert final_pact["tranches"][0]["unverifiable_attempts"] == 15
+
+    # Exact escrow conservation: honest builder credited 120 (100 escrow + 20 stake), all 5 accounts keep 60 wei refunds
+    assert rp.get_refundable_balance(honest_builder) == 120
+    assert rp.get_refundable_balance(sponsor) == 0
+    for acct in spam_accounts:
+        assert rp.get_refundable_balance(acct) == 60

@@ -577,6 +577,7 @@ class ReleasePact(gl.Contract):
                     "tranche_wei": share,
                     "status": "OPEN",
                     "audit_attempts": 0,
+                    "unverifiable_attempts": 0,
                     "builder_attempts": {},
                     "winning_audit_id": "",
                     "builder": "",
@@ -802,31 +803,34 @@ class ReleasePact(gl.Contract):
 
         sponsor = str(pact["sponsor"])
         tranche_wei = int(tranche["tranche_wei"])
-        attempts = int(tranche.get("audit_attempts", 0)) + 1
-        tranche["audit_attempts"] = attempts
-        b_map = dict(tranche.get("builder_attempts", {}))
-        b_map[builder] = int(b_map.get(builder, 0)) + 1
-        tranche["builder_attempts"] = b_map
 
         payout_recipient = builder
         payout_wei = 0
 
         if verdict == "UNVERIFIABLE_FETCH":
+            # Fully refunded failed fetches must not consume the tranche's shared or per-builder claim allowance.
+            tranche["unverifiable_attempts"] = int(tranche.get("unverifiable_attempts", 0)) + 1
             payout_recipient = builder
             payout_wei = stake_wei
             self._credit_refundable(builder, stake_wei)
-        elif verdict in ("NOT_DELIVERED", "INSUFFICIENT_EVIDENCE"):
-            payout_recipient = sponsor
-            payout_wei = stake_wei
-            self._credit_refundable(sponsor, stake_wei)
-        elif verdict == "FEATURE_DELIVERED":
-            payout_recipient = builder
-            payout_wei = tranche_wei + stake_wei
-            self._credit_refundable(builder, payout_wei)
-            tranche["status"] = "DELIVERED_UNLOCKED"
-            tranche["winning_audit_id"] = audit_id
-            tranche["builder"] = builder
-            pact["remaining_wei"] = max(0, int(pact["remaining_wei"]) - tranche_wei)
+        else:
+            tranche["audit_attempts"] = int(tranche.get("audit_attempts", 0)) + 1
+            b_map = dict(tranche.get("builder_attempts", {}))
+            b_map[builder] = int(b_map.get(builder, 0)) + 1
+            tranche["builder_attempts"] = b_map
+
+            if verdict in ("NOT_DELIVERED", "INSUFFICIENT_EVIDENCE"):
+                payout_recipient = sponsor
+                payout_wei = stake_wei
+                self._credit_refundable(sponsor, stake_wei)
+            elif verdict == "FEATURE_DELIVERED":
+                payout_recipient = builder
+                payout_wei = tranche_wei + stake_wei
+                self._credit_refundable(builder, payout_wei)
+                tranche["status"] = "DELIVERED_UNLOCKED"
+                tranche["winning_audit_id"] = audit_id
+                tranche["builder"] = builder
+                pact["remaining_wei"] = max(0, int(pact["remaining_wei"]) - tranche_wei)
 
         # Update overall pact status based on tranche states
         pact["tranches"][t_idx] = tranche
